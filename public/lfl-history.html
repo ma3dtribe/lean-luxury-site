@@ -3,16 +3,16 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>LFL History Book 2.3 | MA3DTribe</title>
+<title>LFL History Book 2.4 | MA3DTribe</title>
 
-<meta property="og:title" content="LFL History Book 2.3 | MA3DTribe">
+<meta property="og:title" content="LFL History Book 2.4 | MA3DTribe">
 <meta property="og:description" content="Explore 19 seasons of LFL history, championships, power rankings, scoring leaders, records, and franchise legacies.">
 <meta property="og:image" content="https://ma3dtribe.com/images/lfl-history-preview.png">
 <meta property="og:url" content="https://ma3dtribe.com/lfl-history.html">
 <meta property="og:type" content="website">
 
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="LFL History Book 2.3 | MA3DTribe">
+<meta name="twitter:title" content="LFL History Book 2.4 | MA3DTribe">
 <meta name="twitter:description" content="Championships • Records • Team Histories • Power Rankings">
 <meta name="twitter:image" content="https://ma3dtribe.com/images/lfl-history-preview.png">
 
@@ -355,7 +355,7 @@ table{min-width:0;font-size:13px;font-variant-numeric:tabular-nums}th,td{padding
 
 <section class="hero section" id="dashboard">
   <div class="kicker">MA3DTRIBE Analytics Presents</div>
-  <h1>LFL HISTORY BOOK 2.3</h1>
+  <h1>LFL HISTORY BOOK 2.4</h1>
   <h2>THE OFFICIAL LEAGUE RECORD BOOK • 2007 - 2025</h2>
   <p>Explore the champions, rivalries, scoring records and franchise legacies that define the LFL.</p>
   <div class="status" id="loadStatus">Loading Google Sheets data...</div>
@@ -742,6 +742,12 @@ const BEST_TEAM_KEYS=["Best Overall Record","Best Overall Team","Best Overall Le
 function bestTeamsForSeason(year){
   const known=new Set(Object.values(FRANCHISE_ALIASES));
   const teams=r=>BEST_TEAM_KEYS.flatMap(k=>splitTeams(r[k])).filter(t=>known.has(t));
+  // The Division Champions tab explicitly identifies the league-wide winner(s).
+  // Never count the division champion columns as overall winners.
+  const official=seasonRows("Division Champions",year).flatMap(r=>
+    Object.entries(r).filter(([k])=>teamKey(k)==="bestoverallrecord")
+      .flatMap(([,v])=>splitTeams(v)).filter(t=>known.has(t)));
+  if(official.length) return [...new Set(official)];
   const explicit=seasonRows("Best Overall Leaders",year).flatMap(teams);
   if(explicit.length) return [...new Set(explicit)];
   const rows=seasonRows("Regular_Season_Standings",year).map(r=>{
