@@ -2422,8 +2422,214 @@ function candidateContext(player = {}, watchContext = null) {
   };
 }
 
+// Decision evidence is intentionally separate from the 12-hour article feed.
+// A direct named subject is required for injuries; contextual mentions do not
+// establish a player's status. Warm history is bounded and never retimestamps news.
+const DECISION_HISTORY_HOURS = 21 * 24;
+const DECISION_HISTORY_LIMIT = 600;
+const decisionNewsHistory = new Map();
+
+function decisionTime(post) {
+  if (post?.timestampEstimated) return 0;
+  const t = Date.parse(post?.publishedAt || "");
+  return Number.isFinite(t) && t <= Date.now() + 5 * 60000 ? t : 0;
+}
+
+function retainDecisionNews(items, now = Date.now()) {
+  const cutoff = now - DECISION_HISTORY_HOURS * 3600000;
+  for (const post of items) {
+    const t = decisionTime(post);
+    if (!t || t < cutoff) continue;
+    const key = normalize(post.guid || "") ||
+      [post.sourceKey, post.headline || post.title, post.text].map(normalize).join("|");
+    const existing = decisionNewsHistory.get(key);
+    if (!existing || t < decisionTime(existing)) decisionNewsHistory.set(key, post);
+  }
+  for (const [key, post] of decisionNewsHistory) {
+    if (decisionTime(post) < cutoff) decisionNewsHistory.delete(key);
+  }
+  const sorted = [...decisionNewsHistory.entries()].sort((a,b) => decisionTime(b[1]) - decisionTime(a[1]));
+  for (const [key] of sorted.slice(DECISION_HISTORY_LIMIT)) decisionNewsHistory.delete(key);
+  return sorted.slice(0, DECISION_HISTORY_LIMIT).map(([,post]) => post);
+}
+
+function decisionSubjectClauses(post, playerName) {
+  // Scraped titles are often synthetic ("NBC Sports Rotoworld: Player A").
+  // Use the real headline and sentences whose grammatical subject is the player.
+  const synthetic = /^(?:NBC Sports Rotoworld|FantasyPros Player News):/i.test(post.title || "");
+  const headline = post.headline || (!synthetic ? post.title : "") || "";
+  const text = post.newsBody || post.text || "";
+  const aliases = normalizedPlayerAliases(playerName).sort((a,b) => b.length - a.length);
+  if (!aliases.length) return [];
+  const name = aliases.map(escapeRegExp).join("|");
+  // Allow a short team/position prefix, but not a different subject followed by
+  // "with", "behind", "for", "after", "without", or another player's name.
+  const subject = new RegExp("^(?:(?:[a-z0-9.-]+ )+(?:rb|wr|qb|te|lb|dl|cb|s|k|running back|wide receiver|quarterback|linebacker|safety|cornerback|tight end) )?(?:" + name + ")(?= |$)", "i");
+  const out = [];
+  for (const part of [headline, text]) {
+    for (const sentence of String(part).split(/(?:[!?;]|\.(?=\s+[A-Z]))\s*|\n+/)) {
+      const n = normalize(sentence).replace(/^[^a-z0-9]+/, "");
+      const match = n.match(subject);
+      if (!match) continue;
+      // A status in a subordinate clause belongs to its own subject.
+      const predicate = n.slice(match[0].length).trim().split(/\b(?:with|without|after|because|while|although|whereas|as|behind|alongside|but|if|unless|when|following|due to|and)\b/)[0].trim();
+      if (!predicate || /\b(?:says|said|tells|notes|believes|thinks|confirms|discusses|replaces|replacing|fill in for|steps in for)\b/.test(predicate)) continue;
+      out.push(predicate);
+    }
+  }
+  return [...new Set(out)];
+}
+
+function directDecisionSignal(post, playerName) {
+  const clauses = decisionSubjectClauses(post, playerName);
+  let status = "", seasonEnding = false, role = 0, injury = false;
+  for (const clause of clauses) {
+    // Disallow uncertainty/negation from becoming a definitive OUT or IR label.
+    const uncertain = /\b(?:could|may|might|possibly|potentially|unclear|not (?:yet |been |yet been )?ruled out|not (?:expected to miss|out|inactive|injured|on injured reserve)|avoided|avoid|no longer)\b/.test(clause);
+    const season = /\b(?:season-ending|season ending|out for the season|will miss the rest of (?:the |his )?season|will miss the remainder of (?:the |his )?season|not expected to (?:return|play) (?:again )?this season|will not (?:return|play) (?:again )?this season)\b/.test(clause);
+    let s = "";
+    if (!uncertain && season) { s = "OUT"; seasonEnding = true; }
+    else if (!uncertain && /\b(?:placed on (?:injured reserve|ir)|lands? on (?:injured reserve|ir)|on injured reserve|moved to (?:injured reserve|ir)|placed on pup)\b/.test(clause)) s = "IR/PUP";
+    else if (!uncertain && /\b(?:ruled out|is out|listed as out|out for (?:week|sunday|monday|thursday|the game|this week)|will not play|wont play|not expected to play|will miss (?:week|sundays|mondays|thursdays|the game|this week)|is inactive|inactive for|declared inactive)\b/.test(clause) && !/\bout of (?:the )?(?:protocol|injury report)\b/.test(clause)) s = "OUT";
+    else if (/\b(?:activated from (?:ir|injured reserve|pup)|cleared to play|cleared (?:concussion )?protocol|removed from (?:the )?injury report|no injury designation|officially active|will play|is active)\b/.test(clause) && !uncertain && !/\bnot\b/.test(clause)) s = "CLEARED";
+    else if (/\b(?:doubtful)\b/.test(clause)) s = "DOUBTFUL";
+    else if (/\b(?:questionable|game-time decision|game time decision)\b/.test(clause)) s = "QUESTIONABLE";
+    else if (/\b(?:did not practice|missed practice|did not participate|dnp)\b/.test(clause)) s = "DNP";
+    else if (/\b(?:limited practice|limited participant|limited participation)\b/.test(clause)) s = "LIMITED";
+    else if (/\b(?:full practice|full participant|practiced fully|full participation|returned to practice|resumed practice)\b/.test(clause)) s = "RETURNED";
+    else if (!uncertain && /\b(?:expected to play|good to go|on track to play)\b/.test(clause) && !/\bnot\b/.test(clause)) s = "EXPECTED TO PLAY";
+    if (!status && s) status = s;
+    if (/\b(?:suffer(?:s|ed)?|sustain(?:s|ed)?|exits?|left|leaves?)\b.{0,60}\b(?:injury|concussion|hurt|injured|ankle|knee|hamstring|shoulder)\b/.test(clause)) injury = true;
+    if (/\b(?:named starter|will start|starting role|takes over|lead back|lead role|primary back|workhorse|expanded role|increased workload|more carries|every-down|every down|green dot|full-time role|full time role)\b/.test(clause) && !uncertain && !/\bnot\b/.test(clause)) role = Math.max(role, 14);
+    if (/\b(?:demoted|benched|backup|reserve role|not starting|second team|practice squad)\b/.test(clause) && !/\b(?:promoted|elevated)\b/.test(clause)) role = Math.min(role, -14);
+  }
+  return { status, seasonEnding, role, injury };
+}
+
+function canonicalAvailability(raw) {
+  const n = normalize(raw || "ACTIVE").replace(/_/g, " ");
+  if (/injured reserve|\bir\b|\bpup\b|\bnfi\b|physically unable|reserve injured|susp/.test(n)) return "IR/PUP";
+  if (/\bout\b|inactive/.test(n) || n === "o") return "OUT";
+  if (/doubtful/.test(n) || n === "d") return "DOUBTFUL";
+  if (/question|gtd|game time|dtd/.test(n) || n === "q") return "QUESTIONABLE";
+  if (/dnp|did not practice/.test(n)) return "DNP";
+  if (/limited/.test(n)) return "LIMITED";
+  return "ACTIVE";
+}
+
+function effectiveAvailability(player, evidence) {
+  const raw = canonicalAvailability(player.injuryStatus || player.status);
+  if (!evidence) return { status: raw, raw, post: null, publishedAt: "" };
+  const { status, seasonEnding, post } = evidence;
+  const age = (Date.now() - decisionTime(post)) / 3600000;
+  let effective = raw;
+  if (status === "IR/PUP" && age <= (seasonEnding ? DECISION_HISTORY_HOURS : 7 * 24)) effective = status;
+  else if (status === "OUT" && age <= (seasonEnding ? DECISION_HISTORY_HOURS : 72) && raw !== "IR/PUP") effective = status;
+  else if (status === "CLEARED" && age <= 72) {
+    // Explicit activation, not practice participation, can override IR.
+    if (raw !== "IR/PUP" || /activated from (?:ir|injured reserve|pup)/i.test((post.headline || post.title || "") + " " + (post.text || ""))) effective = "ACTIVE";
+  } else if (raw === "ACTIVE" && age <= 48 && ["DOUBTFUL","QUESTIONABLE","DNP","LIMITED"].includes(status)) effective = status;
+  else if (["QUESTIONABLE","DNP","LIMITED"].includes(raw) && age <= 48 && ["RETURNED","EXPECTED TO PLAY"].includes(status)) effective = status === "EXPECTED TO PLAY" ? "QUESTIONABLE" : raw;
+  return { status: effective, raw, post: effective !== raw ? post : null, publishedAt: effective !== raw ? post.publishedAt : "" };
+}
+
+function playerDecisionContext(player) {
+  return player?._zooDecision || { availability: effectiveAvailability(player || {}, null), weeklyOpportunity: 0, seasonOpportunity: 0, directRole: 0, notes: [], changes: [] };
+}
+
+function buildDecisionContexts(espnData, catalog, history, week) {
+  const evidenceByName = new Map(), byName = new Map(), groups = new Map();
+  for (const player of catalog) {
+    if (!player.name) continue;
+    const key = normalize(player.name);
+    byName.set(key, player);
+    const group = normalizeNflTeam(player.nflTeam) + "|" + canonicalPosition(player.position);
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push(player);
+  }
+  // Match all catalog players, including injured teammates excluded from the
+  // display universe. First/latest direct report supersedes older reports.
+  for (const post of history) {
+    const text = " " + normalize([post.headline, post.title, post.text, post.newsBody].filter(Boolean).join(" ")) + " ";
+    for (const player of catalog) {
+      if (!normalizedTextContainsPlayer(text, player.name)) continue;
+      const key = normalize(player.name);
+      const signal = directDecisionSignal(post, player.name);
+      const entry = evidenceByName.get(key) || {};
+      const age = (Date.now() - decisionTime(post)) / 3600000;
+      if (!entry.availability && signal.status) entry.availability = { ...signal, post };
+      if (!entry.injury && signal.injury && age <= 72) entry.injury = { ...signal, post };
+      if (!entry.role && signal.role && age <= 7 * 24) entry.role = { adjustment: signal.role, post };
+      evidenceByName.set(key, entry);
+    }
+  }
+  const contexts = new Map();
+  for (const player of catalog) {
+    const key = normalize(player.name);
+    const entry = evidenceByName.get(key) || {};
+    const availability = effectiveAvailability(player, entry.availability);
+    contexts.set(key, { availability, weeklyOpportunity: 0, seasonOpportunity: 0,
+      directRole: entry.role?.adjustment || 0, notes: [], changes: [] });
+  }
+  for (const player of catalog) {
+    const key = normalize(player.name), ctx = contexts.get(key);
+    const team = normalizeNflTeam(player.nflTeam), pos = canonicalPosition(player.position);
+    if (!team || !["RB","WR","TE","QB"].includes(pos) || ["OUT","IR/PUP","DOUBTFUL"].includes(ctx.availability.status)) continue;
+    const rank = Number(player.expertRanking?.averageRank);
+    const count = Number(player.expertRanking?.expertCount || 0);
+    const thresholds = { RB: 24, WR: 24, TE: 10, QB: 10 };
+    const ranked = count > 0 && rank > 0 && rank <= thresholds[pos];
+    const established = playerMarketQuality(player) >= 45 || ctx.directRole > 0;
+    if (!ranked && !established) continue;
+    for (const mate of groups.get(team + "|" + pos) || []) {
+      if (normalize(mate.name) === key) continue;
+      const m = contexts.get(normalize(mate.name));
+      const record = evidenceByName.get(normalize(mate.name)) || {};
+      const status = m.availability.status;
+      const strongLoss = ["OUT","IR/PUP"].includes(status);
+      const uncertainLoss = ["DOUBTFUL","QUESTIONABLE","DNP","LIMITED"].includes(status) || Boolean(record.injury && !["CLEARED","RETURNED","EXPECTED TO PLAY"].includes(record.availability?.status));
+      if (!strongLoss && !uncertainLoss) continue;
+      // A teammate must be a material competitor, not a random fringe reserve.
+      // A named season-ending injury or direct evidence of the player's new role
+      // corroborates an otherwise missing ESPN ownership field.
+      const mateMarket = Number(mate.percentOwned || 0), mateStart = Number(mate.percentStarted || 0);
+      const mateAvg = Number(productionSnapshot(mate).seasonActualAverage || 0);
+      const mateRank = Number(mate.expertRanking?.averageRank);
+      const material = mateMarket >= 20 || mateStart >= 5 ||
+        mateAvg >= historicalPositionAverage(pos) * 0.30 ||
+        (mateRank > 0 && mateRank <= thresholds[pos]) || record.availability?.seasonEnding || ctx.directRole > 0;
+      if (!material) continue;
+      const longer = status === "IR/PUP" || Boolean(record.availability?.seasonEnding && strongLoss);
+      // Weekly absences are especially relevant in the last weeks of redraft.
+      const lateSeason = Number(week) >= 15;
+      const weekly = strongLoss ? (ranked ? 24 : 14) : (ranked ? 10 : 5);
+      const season = longer ? (ranked ? 24 : 15) :
+        strongLoss ? (lateSeason ? 17 : 7) : (lateSeason ? 8 : 4);
+      ctx.weeklyOpportunity = Math.max(ctx.weeklyOpportunity, weekly);
+      ctx.seasonOpportunity = Math.max(ctx.seasonOpportunity, season);
+      const detail = record.availability?.seasonEnding && strongLoss ? "reported season-ending absence" : strongLoss ? status : status === "ACTIVE" ? "reported injury (availability uncertain)" : status;
+      const note = mate.name + ": " + detail + "; " + player.name + (strongLoss ? " has increased opportunity" : " may gain opportunity; monitor confirmation");
+      ctx.notes.push(note);
+      const post = m.availability.post || record.availability?.post || record.injury?.post || null;
+      ctx.changes.push({ note, post, strongLoss, teammate: mate.name });
+    }
+  }
+  // Attach one shared decision record to all representations of a player,
+  // without adding internal data to the existing public payload.
+  const attach = p => {
+    const ctx = contexts.get(normalize(p?.name));
+    if (ctx) Object.defineProperty(p, "_zooDecision", { value: ctx, configurable: true, enumerable: false });
+  };
+  for (const p of catalog) attach(p);
+  for (const p of getZooRoster(espnData)) attach(p);
+  for (const p of espnData.availablePlayers || []) attach(p);
+  for (const p of espnData.watchList || []) attach(p);
+  for (const t of espnData.teams || []) for (const p of t.roster || []) attach(p);
+  return contexts;
+}
+
 function injuryAvailabilityAdjustment(player = {}) {
-  const status = normalize(player.injuryStatus || player.status || "");
+  const status = normalize(playerDecisionContext(player).availability.status);
 
   if (!status || status === "active" || status === "healthy") return 0;
   if (/(injured reserve|\bir\b|pup|physically unable|nfi|reserve)/.test(status)) return -32;
@@ -2444,40 +2650,20 @@ const CURRENT_ROLE_OVERRIDES = {
   "cody barton": { adjustment: -12, note: "starting-role value acknowledged, but current opportunity does not justify an automatic ADD NOW grade" }
 };
 
-function roleOpportunitySignal(player = {}, posts = []) {
-  const related = postsForPlayer(posts, player.name);
-  let adjustment = 0;
-  const notes = [];
-
-  for (const post of related.slice(0, 8)) {
-    const text = normalize(`${post.title || ""} ${post.text || ""}`);
-
-    if (/(practice squad|signed to the practice squad|backup|second team|second-team|not starting|reserve role)/.test(text)) {
-      adjustment = Math.min(adjustment, -18);
-      notes.push("current news indicates a reserve/non-starting role");
-    }
-
-    if (/(named starter|starting linebacker|starting corner|starting safety|starting defensive|first team|first-team|every down|every-down|green dot|full time role|full-time role|100% of snaps|all defensive snaps)/.test(text)) {
-      adjustment = Math.max(adjustment, 14);
-      notes.push("current news supports a starting/high-snap role");
-    }
-
-    if (/(promoted from the practice squad|elevated from the practice squad)/.test(text)) {
-      adjustment = Math.max(adjustment, 4);
-      notes.push("recent roster promotion increases opportunity");
-    }
-  }
-
+function roleOpportunitySignal(player = {}, posts = [], horizon = "season") {
+  const ctx = playerDecisionContext(player);
+  // No whole-article role regex: another player's "backup" or "starter"
+  // description is not evidence about this player.
+  let adjustment = ctx.directRole + (horizon === "weekly" ? ctx.weeklyOpportunity : ctx.seasonOpportunity);
+  const notes = [...ctx.notes];
+  if (ctx.directRole > 0) notes.push("Player-specific report supports a larger role");
+  if (ctx.directRole < 0) notes.push("Player-specific report indicates a reduced role");
   const override = CURRENT_ROLE_OVERRIDES[normalize(player.name)] || null;
   if (override) {
     adjustment += Number(override.adjustment || 0);
     notes.push(override.note);
   }
-
-  return {
-    adjustment: clamp(Math.round(adjustment), -35, 20),
-    notes: [...new Set(notes)]
-  };
+  return { adjustment: clamp(Math.round(adjustment), -35, 30), notes: [...new Set(notes)] };
 }
 
 function playerAvailabilityContext(player = {}, posts = []) {
@@ -2498,7 +2684,7 @@ function expertRankingValueScore(player = {}) {
 
   // IDP rule: no valid FantasyPros/4for4 ranking means 0 Expert points.
   // Offense keeps the existing behavior unchanged.
-  if (!ranking || !Number.isFinite(Number(ranking.averageRank))) {
+  if (!ranking || !Number.isFinite(Number(ranking.averageRank)) || Number(ranking.averageRank) <= 0) {
     return idpPosition ? 0 : null;
   }
 
@@ -2566,6 +2752,7 @@ function newsMomentumScore(player = {}, posts = []) {
 function universalPlayerScore(player = {}, posts = []) {
   const expert = expertRankingValueScore(player);
   const production = lflProductionScore(player);
+  const ctx = playerDecisionContext(player);
   const roleOpportunity = roleOpportunityScore(player, posts);
   const marketValue = playerMarketQuality(player);
   const healthAvailability = healthAvailabilityScore(player);
@@ -2578,6 +2765,20 @@ function universalPlayerScore(player = {}, posts = []) {
     (healthAvailability * 0.07) +
     (newsMomentum * 0.03)
   ), 0, 100);
+  // Historical season averages lag genuine depth-chart changes. Preserve the
+  // original LFL production statistic, but recognize corroborated forward value.
+  // A weekly-only injury has a much smaller effect than a multiweek absence.
+  const verifiedRank = Number(player.expertRanking?.averageRank);
+  const rankSupported = Number(player.expertRanking?.expertCount || 0) > 0 && verifiedRank > 0;
+  const healthy = !["IR/PUP", "OUT", "DOUBTFUL"].includes(ctx.availability.status);
+  if (healthy && ctx.seasonOpportunity > 0) {
+    score += Math.round(ctx.seasonOpportunity * 0.42);
+    if (rankSupported && canonicalPosition(player.position) === "RB" && verifiedRank <= 24) {
+      const floor = 64 + (24 - verifiedRank) * 0.70 + ctx.seasonOpportunity * 0.48;
+      score = Math.max(score, Math.round(floor));
+    }
+    score = clamp(score);
+  }
   // An elite overall grade requires elite production AND expert/market support.
   // Kickers can be valuable weekly without being 90+ overall roster assets.
   const eliteEvidence = expert != null && expert >= 85 &&
@@ -2592,6 +2793,9 @@ function universalPlayerScore(player = {}, posts = []) {
     marketValue: Math.round(marketValue),
     healthAvailability,
     newsMomentum,
+    forwardOpportunity: ctx.seasonOpportunity,
+    opportunityReasons: ctx.notes,
+    availabilityStatus: ctx.availability.status,
     production: productionSnapshot(player),
     historicalPositionAverage: historicalPositionAverage(player.position)
   }};
@@ -2649,32 +2853,25 @@ function weeklyProductionScore(player = {}) {
 }
 
 function weeklyHealthScore(player = {}) {
-  const rawStatus = String(player.injuryStatus || player.status || "").trim().toUpperCase();
-  if (!rawStatus || rawStatus === "ACTIVE" || rawStatus === "HEALTHY") {
-    return { score: 100, status: rawStatus || "ACTIVE", rawStatus: rawStatus || "ACTIVE", conflict: false };
-  }
-  if (rawStatus === "Q" || rawStatus.includes("QUESTION") || rawStatus.includes("DTD")) {
-    return { score: 70, status: rawStatus, rawStatus, conflict: false };
-  }
-  if (rawStatus === "D" || rawStatus.includes("DOUBT")) {
-    return { score: 40, status: rawStatus, rawStatus, conflict: false };
-  }
-  if (rawStatus === "OUT" || rawStatus.includes("INACTIVE")) {
-    return { score: 15, status: rawStatus, rawStatus, conflict: false };
-  }
-  if (rawStatus.includes("IR") || rawStatus.includes("SUSP")) {
-    return { score: 5, status: rawStatus, rawStatus, conflict: false };
-  }
-  return { score: 85, status: rawStatus, rawStatus, conflict: false };
+  const ctx = playerDecisionContext(player).availability;
+  const rawStatus = String(player.injuryStatus || player.status || "ACTIVE").trim().toUpperCase();
+  const score = { ACTIVE: 100, QUESTIONABLE: 70, DNP: 65, LIMITED: 75,
+    DOUBTFUL: 40, OUT: 15, "IR/PUP": 5 }[ctx.status] ?? 85;
+  return { score, status: ctx.status, rawStatus, conflict: ctx.status !== ctx.raw };
 }
 
 function weeklyRoleScore(player = {}, posts = []) {
   // Role is independent of expert rankings and actual production.
   const started = Number(player.percentStarted);
-  const role = roleOpportunitySignal(player, posts);
+  const role = roleOpportunitySignal(player, posts, "weekly");
   const startedScore = Number.isFinite(started) && started > 0
     ? clamp(started * 1.15, 0, 100) : 35;
-  const score = startedScore * 0.65 + 35 * 0.35 + role.adjustment * 1.5;
+  const ctx = playerDecisionContext(player);
+  const rank = Number(player.expertRanking?.averageRank);
+  const credibleRank = Number(player.expertRanking?.expertCount || 0) > 0 && rank > 0;
+  const usageFloor = ctx.weeklyOpportunity > 0 && credibleRank && rank <= 24
+    ? 45 + ctx.weeklyOpportunity * 1.2 : 0;
+  const score = Math.max(usageFloor, startedScore * 0.65 + 35 * 0.35 + role.adjustment * 1.5);
   return clamp(Math.round(score), 0, 100);
 }
 
@@ -2699,11 +2896,23 @@ function weeklyAdviceRating(player = {}, posts = []) {
     (health.score * 0.15) +
     (matchupNews * 0.05)
   ) / otherWeight;
+  // A recent role change makes full-season usage less predictive of this week.
+  // Do not fabricate LFL points: add a transparent forward-opportunity signal.
+  const ctx = playerDecisionContext(player);
+  const rank = Number(player.expertRanking?.averageRank);
+  if (health.score >= 90 && ctx.weeklyOpportunity > 0) {
+    score += ctx.weeklyOpportunity * 0.40;
+    if (position === "RB" && Number(player.expertRanking?.expertCount || 0) > 0 && rank > 0 && rank <= 24) {
+      const floor = 69 + (24 - rank) * 0.70 + ctx.weeklyOpportunity * 0.48;
+      score = Math.max(score, Math.min(94, floor));
+    }
+  }
   // Availability is a hard weekly constraint, even when experts are optimistic.
   if (health.score <= 15) score = Math.min(score, 25);
   else if (health.score <= 40) score = Math.min(score, 50);
   // Require corroborating expert, production, and role evidence for 90+.
-  if (!(expert >= 85 && production.score >= 85 && role >= 65 && health.score >= 90)) {
+  if (!(expert >= 85 && role >= 65 && health.score >= 90 &&
+      (production.score >= 85 || (ctx.weeklyOpportunity >= 20 && Number(player.expertRanking?.expertCount || 0) >= 2)))) {
     score = Math.min(score, 89);
   }
   return {
@@ -2714,6 +2923,8 @@ function weeklyAdviceRating(player = {}, posts = []) {
       recentLflProduction: production.score,
       healthAvailability: health.score,
       matchupNews,
+      forwardOpportunity: ctx.weeklyOpportunity,
+      opportunityReasons: ctx.notes,
       averagePoints: production.average,
       currentWeekActual: production.actual,
       status: health.status,
@@ -2810,7 +3021,7 @@ function buildWatchListIntelligence(
   for (const watchPlayer of watchList) {
     const catalogPlayer = playerCatalog.find(
       player =>
-        String(player.playerId || "") === String(watchPlayer.playerId || "") ||
+        (watchPlayer.playerId && String(player.playerId || "") === String(watchPlayer.playerId)) ||
         normalize(player.name) === normalize(watchPlayer.name)
     ) || watchPlayer;
 
@@ -2872,8 +3083,8 @@ function buildWatchListIntelligence(
     if (news >= 15) reasons.push("actionable live news");
     if (claimRisk >= 60) reasons.push("elevated waiver claim risk");
     if (historicalIndex >= 60) reasons.push(`strong 2023-2025 LFL scoring environment for ${position}`);
-    if (availability.injuryAdjustment <= -24) reasons.push(`major availability penalty: ${catalogPlayer.injuryStatus || "inactive/reserve status"}`);
-    else if (availability.injuryAdjustment < 0) reasons.push(`injury/status penalty: ${catalogPlayer.injuryStatus || "limited availability"}`);
+    if (availability.injuryAdjustment <= -24) reasons.push(`major availability penalty: ${playerDecisionContext(catalogPlayer).availability.status}`);
+    else if (availability.injuryAdjustment < 0) reasons.push(`injury/status penalty: ${playerDecisionContext(catalogPlayer).availability.status}`);
     reasons.push(...availability.roleNotes);
     if (!reasons.length) reasons.push("depth value versus current Zoo construction");
 
@@ -2893,7 +3104,7 @@ function buildWatchListIntelligence(
         claimRisk,
         replacementValue
       },
-      injuryStatus: catalogPlayer.injuryStatus || "ACTIVE",
+      injuryStatus: playerDecisionContext(catalogPlayer).availability.status,
       historicalPositionAverage: historicalPositionAverage(position),
       currentZooCount: currentCount,
       preferredZooCount: preferred,
@@ -2951,7 +3162,7 @@ function buildSuggestedWatchList(
       if (rosterNeedScore(position, counts) >= 24) reasons.push(`Zoo roster need provides only a small ${position} tie-breaker`);
       if (marketQuality >= 55) reasons.push("strong current fantasy market signal");
       if (news >= 15) reasons.push("actionable live news signal");
-      if (availability.injuryAdjustment <= -24) reasons.push(`reserve/injury penalty: ${player.injuryStatus || "inactive"}`);
+      if (availability.injuryAdjustment <= -24) reasons.push(`reserve/injury penalty: ${playerDecisionContext(player).availability.status}`);
       reasons.push(...availability.roleNotes);
       if (!reasons.length) reasons.push("Zoo-value profile is stronger than many currently watched options");
 
@@ -2960,7 +3171,7 @@ function buildSuggestedWatchList(
         name: player.name,
         position,
         nflTeam: player.nflTeam || "",
-        injuryStatus: player.injuryStatus || "ACTIVE",
+        injuryStatus: playerDecisionContext(player).availability.status,
         zooValueScore: score,
         priorityScore: score,
         recommendation,
@@ -3016,6 +3227,7 @@ function buildBestAvailableOptions(
 
       return {
         ...player,
+        injuryStatus: playerDecisionContext(player).availability.status,
         position: canonicalPosition(player.position),
         acquisitionScore: zooValueScore,
         zooValueScore,
@@ -3033,25 +3245,6 @@ function buildBestAvailableOptions(
 }
 
 
-function getPracticeAvailabilityStatus(text = "") {
-  const n = ` ${normalize(text)} `;
-
-  if (/( injured reserve | placed on ir | reserve injured | pup | physically unable to perform )/.test(n)) return "IR/PUP";
-  if (/( inactive | ruled out | will not play | not expected to play )/.test(n)) return "OUT";
-  if (/( game time decision | game-time decision | gtd )/.test(n)) return "GAME-TIME DECISION";
-  if (/( doubtful )/.test(n)) return "DOUBTFUL";
-  if (/( questionable )/.test(n)) return "QUESTIONABLE";
-  if (/( did not practice | dnp | missed practice | not practicing | did not participate )/.test(n)) return "DNP";
-  if (/( limited practice | limited participant | limited participation )/.test(n)) return "LIMITED";
-  if (/( full practice | full participant | full participation )/.test(n)) return "FULL";
-  if (/( returned to practice | back at practice | returned to drills | back on the field | resumed practice )/.test(n)) return "RETURNED";
-  if (/( cleared to play | cleared for contact | cleared | no injury designation | removed from injury report )/.test(n)) return "CLEARED";
-  if (/( expected to play | will play | good to go | on track to play )/.test(n)) return "EXPECTED TO PLAY";
-  if (/( practicing | practiced | participating in practice | working at practice )/.test(n)) return "PRACTICING";
-
-  return "";
-}
-
 function isPositiveAvailabilityStatus(status = "") {
   return ["FULL", "RETURNED", "CLEARED", "EXPECTED TO PLAY", "PRACTICING"].includes(String(status));
 }
@@ -3060,108 +3253,15 @@ function isNegativeAvailabilityStatus(status = "") {
   return ["IR/PUP", "OUT", "GAME-TIME DECISION", "DOUBTFUL", "QUESTIONABLE", "DNP", "LIMITED"].includes(String(status));
 }
 
-function recentPostsForPlayer(posts = [], playerName = "", hours = 72) {
-  const cutoff = Date.now() - (hours * 60 * 60 * 1000);
-
-  return posts.filter(post => {
-    const published = new Date(post.publishedAt || 0).getTime();
-    if (!Number.isFinite(published) || published < cutoff) return false;
-
-    const i = post.intelligence || {};
-    const direct = Array.isArray(i.players) ? i.players : [];
-    return direct.some(player => normalize(player.name) === normalize(playerName));
-  });
-}
-
-function teammateOpportunityContext(player = {}, posts = [], playerCatalog = []) {
-  const team = normalizeNflTeam(player.nflTeam || "");
-  const position = canonicalPosition(player.position);
-  if (!team || !position) return { adjustment: 0, notes: [], relatedPlayers: [] };
-
-  const playerQuality = playerMarketQuality(player);
-  let adjustment = 0;
-  const notes = [];
-  const relatedPlayers = [];
-
-  const teammates = playerCatalog.filter(candidate =>
-    candidate?.name &&
-    normalize(candidate.name) !== normalize(player.name) &&
-    normalizeNflTeam(candidate.nflTeam || "") === team &&
-    canonicalPosition(candidate.position) === position
-  );
-
-  for (const teammate of teammates) {
-    const teammateQuality = playerMarketQuality(teammate);
-    const teammateEspnStatus = normalize(teammate.injuryStatus || teammate.status || "active");
-    const teammateAvailable = !/(out|injured reserve|\bir\b|pup|physically unable|suspended|doubtful)/.test(teammateEspnStatus);
-    const qualityGap = teammateQuality - playerQuality;
-
-    // ESPN itself is a fallback opportunity signal. A clearly higher-value, active
-    // teammate at the same position narrows the backup's path even when RSS misses
-    // the return-to-practice tweet. This is especially meaningful at RB.
-    if (teammateAvailable && qualityGap >= (position === "RB" ? 18 : 28)) {
-      const espnPenalty = position === "RB" ? -16 : -10;
-      adjustment = Math.min(adjustment, espnPenalty);
-      notes.push(`${teammate.name} is active and materially ahead in ESPN market/role signals, reducing ${player.name}'s opportunity`);
-      relatedPlayers.push(teammate.name);
-    }
-
-    const teammatePosts = recentPostsForPlayer(posts, teammate.name, 72);
-
-    for (const post of teammatePosts.slice(0, 6)) {
-      const combined = `${post.title || ""} ${post.text || ""}`;
-      const status = getPracticeAvailabilityStatus(combined);
-      const n = normalize(combined);
-
-      if (
-        isPositiveAvailabilityStatus(status) ||
-        /(named starter|starting|first team|first-team|lead back|rb1|every down|every-down)/.test(n)
-      ) {
-        if (teammateQuality >= playerQuality + 15 || position === "RB") {
-          adjustment = Math.min(adjustment, position === "RB" ? -24 : -16);
-          notes.push(`${teammate.name} availability/role improved, reducing ${player.name}'s opportunity`);
-          relatedPlayers.push(teammate.name);
-        }
-      }
-
-      if (
-        ["OUT", "IR/PUP", "DNP"].includes(status) ||
-        /(ruled out|placed on injured reserve|will not play)/.test(n)
-      ) {
-        adjustment = Math.max(adjustment, position === "RB" ? 20 : 14);
-        notes.push(`${teammate.name} availability declined, increasing ${player.name}'s opportunity`);
-        relatedPlayers.push(teammate.name);
-      }
-    }
-  }
-
-  return {
-    adjustment: clamp(Math.round(adjustment), -30, 24),
-    notes: [...new Set(notes)],
-    relatedPlayers: [...new Set(relatedPlayers)]
-  };
-}
-
 function currentNewsAvailability(player = {}, posts = []) {
-  const related = recentPostsForPlayer(posts, player.name, 72)
-    .sort((a, b) => new Date(b.publishedAt || 0).getTime() - new Date(a.publishedAt || 0).getTime());
-
-  for (const post of related) {
-    const status = getPracticeAvailabilityStatus(`${post.title || ""} ${post.text || ""}`);
-    if (status) {
-      return {
-        status,
-        post,
-        publishedAt: post.publishedAt || ""
-      };
-    }
-  }
-
-  return {
-    status: String(player.injuryStatus || "ACTIVE").toUpperCase(),
-    post: null,
-    publishedAt: ""
-  };
+  // All status consumers (health, roster decisions, lineup) share this record.
+  // Fallback supports isolated calls and never uses a whole-article status.
+  if (player._zooDecision) return player._zooDecision.availability;
+  const evidence = [...posts].filter(p => decisionTime(p))
+    .sort((a,b) => decisionTime(b) - decisionTime(a))
+    .map(post => ({ ...directDecisionSignal(post, player.name), post }))
+    .find(item => item.status);
+  return effectiveAvailability(player, evidence);
 }
 
 function isZooStarter(player = {}) {
@@ -3216,7 +3316,7 @@ function buildStartingLineupAlerts(
         player: player.name,
         position: canonicalPosition(player.position),
         nflTeam: player.nflTeam || "",
-        lineupStatus: player.rosterStatus || player.lineupSlot || "",
+        lineupStatus: player.lineupSlot || player.rosterStatus || "",
         availabilityStatus: "BYE",
         severity: "URGENT",
         action: "CHANGE LINEUP",
@@ -3255,12 +3355,12 @@ function buildStartingLineupAlerts(
         player: player.name,
         position: canonicalPosition(player.position),
         nflTeam: player.nflTeam || "",
-        lineupStatus: player.rosterStatus || player.lineupSlot || "",
+        lineupStatus: player.lineupSlot || player.rosterStatus || "",
         availabilityStatus: status,
         severity,
         action,
         reason,
-        source: news.post?.author || news.post?.handle || "ESPN / X",
+        source: news.post?.author || news.post?.handle || "ESPN / Player News",
         publishedAt: news.publishedAt || "",
         link: news.post?.link || ""
       });
@@ -3303,14 +3403,14 @@ function buildStartingLineupAlerts(
 function replacementPoolForPosition(roster = [], position = "") {
   const p = canonicalPosition(position);
   const eligible = new Set([p]);
-  if (p === "RB" || p === "WR" || p === "RB_WR") {
+  if (p === "RB_WR") {
     eligible.add("RB");
     eligible.add("WR");
   }
 
   return roster.filter(player =>
     !isZooStarter(player) &&
-    String(player.rosterStatus || player.lineupSlot || "").toUpperCase() !== "IR" &&
+    !/^(IR|INJURED RESERVE)$/.test(String(player.rosterStatus || player.lineupSlot || "").toUpperCase()) &&
     eligible.has(canonicalPosition(player.position))
   );
 }
@@ -3329,43 +3429,44 @@ function buildReplacementRecommendations(
   for (const alert of lineupAlerts) {
     if (!alert.position || alert.position === "UNKNOWN") continue;
 
-    const bench = replacementPoolForPosition(roster, alert.position)
+    const slot = String(alert.lineupStatus || "").toUpperCase();
+    const eligiblePosition = /FLEX|RB\/WR|RB_WR|RB-WR/.test(slot) ? "RB_WR" : alert.position;
+    const isEligible = p => p === eligiblePosition ||
+      (eligiblePosition === "RB_WR" && ["RB", "WR"].includes(p));
+    const playable = p => !["OUT", "IR/PUP", "DOUBTFUL"].includes(currentNewsAvailability(p, posts).status) && !zooPlayerOnBye(p, byeTeams);
+    const bench = replacementPoolForPosition(roster, eligiblePosition).filter(playable)
       .map(player => ({
         source: "ZOO BENCH",
         playerId: player.playerId || null,
         name: player.name,
         position: canonicalPosition(player.position),
         nflTeam: player.nflTeam || "",
-        score: lflBestPlayerScore(player, counts, posts, null)
+        score: weeklyAdviceRating(player, posts).score
       }))
       .sort((a, b) => b.score - a.score);
 
     const watch = (watchListIntelligence || [])
       .filter(player => {
         const p = canonicalPosition(player.position);
-        return p === alert.position || (
-          ["RB", "WR", "RB_WR"].includes(alert.position) &&
-          ["RB", "WR"].includes(p)
-        );
+        return isEligible(p);
       })
-      .filter(player => (player.ownershipStatus === "AVAILABLE" || !player.ownershipStatus) && isActiveNflPlayer(player))
+      .filter(player => player.ownershipStatus === "AVAILABLE" && isActiveNflPlayer(player))
+      .map(player => (espnData.availablePlayers || []).find(p => normalize(p.name) === normalize(player.name)))
+      .filter(player => player && playable(player))
       .map(player => ({
         source: "WATCH LIST",
         playerId: player.playerId || null,
         name: player.name,
         position: canonicalPosition(player.position),
         nflTeam: player.nflTeam || "",
-        score: Number(player.zooValueScore || player.priorityScore || 0)
+        score: weeklyAdviceRating(player, posts).score
       }))
       .sort((a, b) => b.score - a.score);
 
-    const available = buildBestAvailableOptions(espnData, posts, counts, 20, watchListIntelligence)
+    const available = (espnData.availablePlayers || []).filter(p => p?.name && isActiveNflPlayer(p) && playable(p))
       .filter(player => {
         const p = canonicalPosition(player.position);
-        return p === alert.position || (
-          ["RB", "WR", "RB_WR"].includes(alert.position) &&
-          ["RB", "WR"].includes(p)
-        );
+        return isEligible(p);
       })
       .map(player => ({
         source: "LFL WAIVERS",
@@ -3373,7 +3474,7 @@ function buildReplacementRecommendations(
         name: player.name,
         position: canonicalPosition(player.position),
         nflTeam: player.nflTeam || "",
-        score: Number(player.zooValueScore || 0)
+        score: weeklyAdviceRating(player, posts).score
       }));
 
     const best = [...bench, ...watch, ...available]
@@ -3481,6 +3582,7 @@ function buildAddDropDecisions(
 
   for (const add of available) {
     if (decisions.some(item => normalize(item.add?.name) === normalize(add.name))) continue;
+    if (["OUT","IR/PUP","DOUBTFUL"].includes(currentNewsAvailability(add, posts).status)) continue;
 
     const watchRecommendation = normalize(add.watchRecommendation || add.recommendation || "");
     if (watchRecommendation === "ignore") continue;
@@ -3503,7 +3605,7 @@ function buildAddDropDecisions(
       const rosterGain = Math.round(addValue - keepValue);
       // Protect established elite players from inconsistent value scales.
       // A legitimate waiver recommendation must improve the actual roster.
-      const weeklyRanks = dropPlayer.weeklyExpertRankings || dropPlayer.expertRankings || {};
+      const weeklyRanks = dropPlayer.expertRanking || dropPlayer.weeklyExpertRankings || dropPlayer.expertRankings || {};
       const expertRank = Number(
         dropPlayer.consensusRank || dropPlayer.weeklyConsensusRank ||
         weeklyRanks.consensusRank || weeklyRanks.averageRank || 0
@@ -3665,6 +3767,7 @@ function buildOpportunityAlerts(
     });
 
     for (const candidate of candidates) {
+      if (directDecisionSignal(post, candidate.name).role <= 0) continue;
       alerts.push({
         player: candidate.name,
         position: candidate.position || "",
@@ -3748,8 +3851,7 @@ function buildExpendability(espnData = {}, posts = [], watchListIntelligence = [
       ? clamp(rosterPctRaw) : null;
     const startPct = player.percentStarted != null && Number.isFinite(startPctRaw)
       ? clamp(startPctRaw) : null;
-    const isInjured = isNegativeAvailabilityStatus(currentAvailability.status) ||
-      isNegativeAvailabilityStatus(player.injuryStatus);
+    const isInjured = isNegativeAvailabilityStatus(currentAvailability.status);
     // A widely rostered player gets up to 12 points of drop protection;
     // high start usage gives up to 6 more. Injury reduces start-% influence,
     // since managers may bench a valuable player temporarily.
@@ -3773,7 +3875,7 @@ function buildExpendability(espnData = {}, posts = [], watchListIntelligence = [
     if (!surplus) reasons.push('Compare this roster spot against available waiver value');
     return { playerId: player.playerId || null, name: player.name, position,
       nflTeam: player.nflTeam || '', lineupStatus: player.rosterStatus || player.lineupSlot || '',
-      injuryStatus: player.injuryStatus || 'ACTIVE', currentAvailabilityStatus: currentAvailability.status || '',
+      injuryStatus: currentAvailability.status, currentAvailabilityStatus: currentAvailability.status || '',
       expendabilityScore: score, seasonPlayerValue: Math.round(value),
       percentOwned: rosterPct, percentStarted: startPct,
       marketRetentionProtection: Math.round((rosterProtection + startProtection + injuredMarketProtection) * 10) / 10,
@@ -3826,43 +3928,47 @@ function buildExpendability(espnData = {}, posts = [], watchListIntelligence = [
 
 function buildSituationChanges(espnData = {}, posts = []) {
   const roster = getZooRoster(espnData);
+  const pool = [...roster, ...(espnData.availablePlayers || [])];
   const own = new Set(roster.map(p => normalize(p.name)));
-  const available = new Set((espnData.availablePlayers || []).map(p => normalize(p.name)));
   const candidates = new Map();
-  const cutoff = Date.now() - 12 * 60 * 60 * 1000;
-  for (const post of posts) {
-    const when = new Date(post.publishedAt || 0).getTime();
-    if (!Number.isFinite(when) || when < cutoff) continue;
-    const headline = String(post.title || '').trim();
-    const description = String(post.text || '').trim();
-    // Only the headline may establish a change; the article body often discusses teammates.
-    const lead = headline.toLowerCase();
-    const negative = /ruled out|will miss|out for|injured reserve|concussion|sustain(?:s|ed)? .*injur|suffer(?:s|ed)? .*injur|did not practice|limited practice|demoted|benched|lost (?:his |the )?starting/.test(lead);
-    const positive = /cleared to play|full practice|returned to practice|removed from injury report|named starter|promoted to starter|increased (?:role|snaps|workload)|will start/.test(lead);
-    // Mixed or speculative headlines are not sufficiently clear to label.
-    if (negative === positive) continue;
-    const direct = (post.intelligence?.players || []).filter(p => p?.name &&
-      (own.has(normalize(p.name)) || available.has(normalize(p.name))));
-    // Avoid assigning a teammate's headline to every player mentioned in the body.
-    const primary = direct.find(p => headline && textContainsPlayer(headline, p.name));
-    if (!primary) continue;
-    // Do not let a teammate's practice news improve an injured player's status.
-    const rosterPlayer = roster.find(p => normalize(p.name) === normalize(primary.name));
-    const injuryStatus = String(rosterPlayer?.injuryStatus || '').toLowerCase();
-    if (positive && /concussion|protocol/.test(injuryStatus) &&
-        !/cleared (?:concussion )?protocol|cleared to play|removed from injury report/.test(lead)) continue;
-    const key = normalize(primary.name);
-    const item = { player: primary.name, position: primary.position || '',
-      context: own.has(key) ? 'ZOO' : 'AVAILABLE',
-      direction: negative ? 'WORSENED' : 'IMPROVED',
-      reason: description.slice(0, 360) || headline, headline,
-      publishedAt: post.publishedAt || '', link: post.link || '',
-      impactScore: (own.has(key) ? 20 : 0) + (negative ? 15 : 5) +
-        Number(post.intelligence?.fantasyRelevance || 0) };
+  const cutoff = Date.now() - 12 * 3600000;
+  function add(player, direction, reason, post, impact, ongoing = false) {
+    const key = normalize(player.name);
+    const item = { player: player.name, position: canonicalPosition(player.position),
+      context: own.has(key) ? "ZOO" : "AVAILABLE", direction, reason,
+      headline: post?.headline || post?.title || (ongoing ? "Current role / availability" : ""),
+      publishedAt: post?.publishedAt || "", link: post?.link || "", impactScore: impact,
+      ongoing };
     const existing = candidates.get(key);
-    if (!existing || when > new Date(existing.publishedAt || 0).getTime()) candidates.set(key, item);
+    if (!existing || item.impactScore > existing.impactScore) candidates.set(key, item);
   }
-  return [...candidates.values()].sort((a,b) => b.impactScore - a.impactScore).slice(0, 8);
+  for (const player of pool) {
+    const ctx = playerDecisionContext(player);
+    for (const change of ctx.changes || []) {
+      if (!change.strongLoss && !own.has(normalize(player.name))) continue;
+      // Ongoing status, not an old re-published article. Keep old news links
+      // out of the 12-hour display. Its continuing effect is visible as a role change.
+      const recent = decisionTime(change.post) >= cutoff ? change.post : null;
+      add(player, "IMPROVED", change.note, recent, (own.has(normalize(player.name)) ? 75 : 45) + ctx.weeklyOpportunity, !recent);
+    }
+  }
+  for (const post of posts) {
+    if (decisionTime(post) < cutoff) continue;
+    const searchable = " " + normalize([post.headline, post.title, post.text, post.newsBody].filter(Boolean).join(" ")) + " ";
+    for (const player of pool) {
+      if (!normalizedTextContainsPlayer(searchable, player.name)) continue;
+      const signal = directDecisionSignal(post, player.name);
+      const negative = isNegativeAvailabilityStatus(signal.status) || signal.injury || signal.role < 0;
+      const positive = isPositiveAvailabilityStatus(signal.status) || signal.role > 0;
+      if (negative === positive) continue;
+      // Older adverse evidence cannot override an explicitly newer recovery.
+      const ctx = playerDecisionContext(player);
+      if (negative && ctx.availability.status === "ACTIVE" && ["OUT","IR/PUP"].includes(signal.status)) continue;
+      add(player, negative ? "WORSENED" : "IMPROVED", post.headline || post.title || post.text || "",
+        post, (own.has(normalize(player.name)) ? 90 : 55) + (negative ? 15 : 5));
+    }
+  }
+  return [...candidates.values()].sort((a,b) => b.impactScore - a.impactScore).slice(0,8);
 }
 
 function getActionTier({
@@ -4398,43 +4504,18 @@ function getZooUpdateEvent(
   return "UPDATE";
 }
 
-function getZooUpdateRecommendation(
-  post = {},
-  player = {}
-) {
-  const i = post.intelligence || {};
-  const event = getZooUpdateEvent(
-    i.primaryEvent,
-    i.eventTypes || [],
-    `${post.title || ""} ${post.text || ""}`
-  );
-  const n = normalize(`${post.title || ""} ${post.text || ""}`);
-  const lineup = normalize(player.lineupStatus || "");
-  const isStarter = lineup && !/(bench|be|ir)/.test(lineup);
-
-  if (event === "INACTIVE" || /(ruled out|will not play|not expected to play)/.test(n)) {
-    return isStarter ? "CHECK LINEUP" : "HOLD";
+function getZooUpdateRecommendation(post = {}, player = {}) {
+  const signal = directDecisionSignal(post, player.name);
+  const effective = currentNewsAvailability(player, [post]).status;
+  const starter = isZooStarter(player);
+  if (["OUT","IR/PUP"].includes(signal.status) && ["OUT","IR/PUP"].includes(effective)) {
+    return starter ? "CHANGE LINEUP" : "MONITOR";
   }
-
-  if (event === "INJURY") {
-    if (/(doubtful|out|injured reserve| ir |pup)/.test(` ${n} `)) {
-      return isStarter ? "CHECK LINEUP" : "MONITOR";
-    }
-    return "MONITOR";
+  if (["DOUBTFUL","QUESTIONABLE","DNP","LIMITED"].includes(signal.status) || signal.injury) {
+    return starter ? "MONITOR LINEUP" : "MONITOR";
   }
-
-  if (event === "PRACTICE") {
-    if (/(did not practice|missed practice|limited practice|limited participant)/.test(n)) {
-      return isStarter ? "MONITOR LINEUP" : "MONITOR";
-    }
-    if (/(full practice|full participant|returned to practice|practicing|practiced|back at practice)/.test(n)) {
-      return "HOLD";
-    }
-  }
-
-  if (event === "START" || event === "ROLE") return "MONITOR ROLE";
-  if (event === "TRANSACTION") return "REVIEW IMPACT";
-  return i.recommendation || "HOLD";
+  if (signal.role || playerDecisionContext(player).weeklyOpportunity > 0) return "MONITOR ROLE";
+  return "HOLD";
 }
 
 function buildZooPlayerUpdates(
@@ -4461,16 +4542,20 @@ function buildZooPlayerUpdates(
     if (!directNames.length) continue;
 
     const combined = `${post.title || ""} ${post.text || ""}`;
-    const event = getZooUpdateEvent(
-      i.primaryEvent,
-      i.eventTypes || [],
-      combined
-    );
-    const availabilityStatus = getPracticeAvailabilityStatus(combined);
+    const articleEvent = getZooUpdateEvent(i.primaryEvent, i.eventTypes || [], combined);
 
     for (const playerName of directNames) {
       const player = zooByName.get(normalize(playerName));
       if (!player) continue;
+      const signal = directDecisionSignal(post, player.name);
+      const current = currentNewsAvailability(player, posts).status;
+      // A teammate's injury cannot become this player's OUT badge.
+      const availabilityStatus = ["OUT","IR/PUP"].includes(signal.status) && current !== signal.status
+        ? "" : signal.status;
+      const event = signal.role ? "ROLE" : signal.injury ? "INJURY" :
+        ["INACTIVE","INJURY","PRACTICE"].includes(articleEvent) && !availabilityStatus
+          ? (playerDecisionContext(player).weeklyOpportunity > 0 ? "ROLE" : "UPDATE")
+          : articleEvent;
 
       // Keep every direct tweet, suppressing only true duplicate items/stories.
       const storyText = normalize(post.text || post.title || "")
@@ -4794,7 +4879,7 @@ function buildPostIntelligence(
       primaryEvent
     });
 
-  const recommendation =
+  let recommendation =
     getRecommendation({
       actionTier,
       zooPlayers,
@@ -4808,6 +4893,13 @@ function buildPostIntelligence(
       urgentKeywords,
       eventTypes
     });
+
+  if (recommendation === "CHECK ZOO LINEUP" &&
+      !playerMatches.some(player => player.ownershipStatus === "ZOO" &&
+        (isNegativeAvailabilityStatus(directDecisionSignal(post, player.name).status) ||
+         directDecisionSignal(post, player.name).injury))) {
+    recommendation = "MONITOR ZOO PLAYER / ROLE";
+  }
 
   const serializePlayer =
     (
@@ -5241,8 +5333,8 @@ function extractNbcStories(html = "") {
   return stories.slice(0, 80);
 }
 
-function extractItemsFromSource(source = {}, html = "", playerCatalog = []) {
-  const focusPlayers = sourceFocusCatalog(playerCatalog);
+function extractItemsFromSource(source = {}, html = "", playerCatalog = [], decisionMode = false) {
+  const focusPlayers = decisionMode ? playerCatalog : sourceFocusCatalog(playerCatalog);
   const pagePublishedAt = extractPagePublishedAt(html);
   const items = [];
   const seen = new Set();
@@ -5281,11 +5373,10 @@ if (source.type === "PLAYER_NEWS") {
   if (source.key === "nbcsports") {
     publishedAt =
       (typeof storyRecord === "object" && storyRecord?.publishedAt) ||
-      parseNewsTimestamp(story, "") ||
-      new Date().toISOString();
+      parseNewsTimestamp(story, "");
   } else {
     publishedAt =
-      parseNewsTimestamp(story, pagePublishedAt);
+      parseNewsTimestamp(story, "");
   }
 } else {
   publishedAt =
@@ -5313,7 +5404,7 @@ if (source.type === "PLAYER_NEWS") {
       playerNames
     });
 
-    if (items.length >= 25) break;
+    if (items.length >= (decisionMode ? 80 : 25)) break;
   }
 
   return items;
@@ -6793,24 +6884,24 @@ exports.handler = async function () {
       }));
 
     const scrapedItems = [];
+    const decisionScrapedItems = [];
 
     for (const result of sourceResults) {
       if (!result.ok) continue;
 
-      scrapedItems.push(
-        ...extractItemsFromSource(
-          result.source,
-          result.html,
-          playerCatalog
-        )
-      );
+      const extracted = extractItemsFromSource(result.source, result.html, playerCatalog);
+      scrapedItems.push(...extracted);
+      // The decision feed also includes injured teammates who might be absent
+      // from the ranked news universe; it cannot change feed counts.
+      decisionScrapedItems.push(...extractItemsFromSource(result.source, result.html, playerCatalog, true));
     }
 
-    const fantasyProsApiItems =
-      filterNewsItemsToUniverse(
-        await fantasyProsApiPromise,
-        playerCatalog
-      );
+    const allFantasyProsApiItems = await fantasyProsApiPromise;
+    const fantasyProsApiItems = filterNewsItemsToUniverse(allFantasyProsApiItems, playerCatalog);
+    const decisionHistory = retainDecisionNews(dedupeSourceItems([
+      ...allFantasyProsApiItems, ...decisionScrapedItems, ...scrapedItems
+    ]));
+    buildDecisionContexts(espnData, playerCatalog, decisionHistory, Number(espnData.scoringPeriodId || currentWeek));
 
     // Keep both FantasyPros paths: the API can omit articles present on the
     // public player-news page. The existing deduper removes overlap.
@@ -6824,7 +6915,7 @@ exports.handler = async function () {
         ...filteredScrapedItems
       ]).filter(item => {
         const published = new Date(item.publishedAt || 0).getTime();
-        return Number.isFinite(published) && published >= newsCutoff;
+        return Number.isFinite(published) && published >= newsCutoff && published <= Date.now() + 5 * 60000;
       });
 
     const posts =
@@ -6901,7 +6992,7 @@ exports.handler = async function () {
         playerScore: universal.score,
         seasonLongRating: universal.score,
         weeklyAdviceRating: zooOnBye(player) ? null : weekly.score,
-          weeklyStatus: zooOnBye(player) ? "BYE" : "ACTIVE",
+          weeklyStatus: zooOnBye(player) ? "BYE" : weekly.components.status,
         components: universal.components,
         weeklyComponents: weekly.components
       };
@@ -6923,14 +7014,15 @@ exports.handler = async function () {
         return true;
       })
       .map(player => {
-        const weekly = weeklyAdviceRating(player, posts);
+        const fullPlayer = playerCatalog.find(p => (player.playerId && String(p.playerId) === String(player.playerId)) || normalize(p.name) === normalize(player.name)) || player;
+        const weekly = weeklyAdviceRating(fullPlayer, posts);
         return {
           playerId: player.playerId || null,
           name: player.name || "",
           position: canonicalPosition(player.position),
           nflTeam: player.nflTeam || "",
           weeklyAdviceRating: zooOnBye(player) ? null : weekly.score,
-          weeklyStatus: zooOnBye(player) ? "BYE" : "ACTIVE",
+          weeklyStatus: zooOnBye(player) ? "BYE" : weekly.components.status,
           components: weekly.components
         };
       });
