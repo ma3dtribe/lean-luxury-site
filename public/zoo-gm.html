@@ -1129,7 +1129,7 @@
               <tr>
                 <th>Player</th>
                 <th>Pos</th>
-                <th>Score</th>
+                <th>Season | This Week</th>
                 <th>Action</th>
               </tr>
             </thead>
@@ -1745,12 +1745,11 @@
         (item.playerId != null && player.playerId != null && String(item.playerId) === String(player.playerId)) ||
         String(item.name || "").toLowerCase() === String(player.name || "").toLowerCase()
       );
-      const seasonLongRating = Number.isFinite(Number(scoreEntry?.seasonLongRating))
-        ? Number(scoreEntry.seasonLongRating)
-        : (Number.isFinite(Number(scoreEntry?.playerScore)) ? Number(scoreEntry.playerScore) : null);
-      const weeklyAdviceRating = Number.isFinite(Number(scoreEntry?.weeklyAdviceRating))
-        ? Number(scoreEntry.weeklyAdviceRating)
-        : null;
+      const toRating = value => value != null && value !== "" && Number.isFinite(Number(value)) ? Number(value) : null;
+      const seasonLongRating = toRating(scoreEntry?.seasonLongRating ?? scoreEntry?.playerScore);
+      const weeklyAdviceRating = toRating(scoreEntry?.weeklyAdviceRating);
+      const rosterWeeklyLabel = scoreEntry?.weeklyStatus === "BYE" ? "BYE"
+        : weeklyAdviceRating == null ? "—" : esc(weeklyAdviceRating);
 
       rows.push(`
         <tr>
@@ -1762,7 +1761,7 @@
           <td>${esc(player.position)}</td>
           <td>
             <strong>Season ${seasonLongRating == null ? "—" : esc(seasonLongRating)}</strong>
-            <div class="roster-player-meta">This Week ${weeklyAdviceRating == null ? "—" : esc(weeklyAdviceRating)}</div>
+            <div class="roster-player-meta">This Week ${rosterWeeklyLabel}</div>
           </td>
         </tr>
       `);
@@ -1781,7 +1780,23 @@
       return;
     }
 
+    const weeklyLookup = intelligenceData?.weeklyAdviceScores || [];
+    const ratingNumber = value => value != null && value !== "" && Number.isFinite(Number(value))
+      ? Number(value) : null;
+
     body.innerHTML = watchList.map(player => {
+      const weeklyEntry = weeklyLookup.find(item =>
+        (item.playerId != null && player.playerId != null && String(item.playerId) === String(player.playerId)) ||
+        (String(item.name || "").toLowerCase() === String(player.name || "").toLowerCase() &&
+          String(item.position || "").toUpperCase() === String(player.position || "").toUpperCase())
+      );
+      const season = ratingNumber(player.seasonLongRating ?? player.zooValueScore ?? player.priorityScore);
+      const weeklyStatus = player.weeklyStatus || weeklyEntry?.weeklyStatus || "";
+      const weekly = weeklyStatus === "BYE" ? null : ratingNumber(
+        Object.prototype.hasOwnProperty.call(player, "weeklyAdviceRating")
+          ? player.weeklyAdviceRating : weeklyEntry?.weeklyAdviceRating
+      );
+      const weeklyLabel = weeklyStatus === "BYE" ? "BYE" : weekly == null ? "—" : esc(weekly);
       const actionClass = String(player.recommendation || "")
         .replace(/\s+/g, "-")
         .replace(/[^A-Za-z0-9-]/g, "");
@@ -1798,8 +1813,9 @@
 
           <td>${esc(player.position)}</td>
 
-          <td class="priority-score">
-            ${Number(player.priorityScore || 0)}
+          <td>
+            <strong class="priority-score">Season ${season == null ? "—" : esc(season)}</strong>
+            <div class="roster-player-meta">This Week ${weeklyLabel}</div>
           </td>
 
           <td>
