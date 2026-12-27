@@ -961,6 +961,67 @@ function getOpponentTeamId(
   return null;
 }
 
+function lflIdentity(player = {}) {
+  const id = String(player.playerId ?? player.id ?? "").trim();
+  const name = normalize(player.name || player.fullName || player.displayName || "")
+    .replace(/\b(?:jr\.?|sr\.?|ii|iii|iv|v)$/i, "").replace(/[^a-z0-9]/g, "");
+  return { id: id && id !== "0" ? id : "", name };
+}
+
+function lflRosterOwnership(espnData = {}) {
+  const teams = Array.isArray(espnData.teams) ? espnData.teams : [];
+  const teamIds = new Set();
+  const ids = new Set(), names = new Set();
+  const add = player => {
+    const key = lflIdentity(player || {});
+    if (key.id) ids.add(key.id);
+    if (key.name) names.add(key.name);
+  };
+  for (const team of teams) {
+    if (team?.teamId != null && Array.isArray(team.roster) && team.roster.length > 0 &&
+        team.roster.every(p => p && (lflIdentity(p).id || lflIdentity(p).name))) {
+      teamIds.add(String(team.teamId));
+    }
+    for (const player of team?.roster || []) add(player);
+  }
+  for (const player of getZooRoster(espnData)) add(player);
+  const owns = player => {
+    const key = lflIdentity(player || {});
+    return Boolean((key.id && ids.has(key.id)) || (key.name && names.has(key.name)));
+  };
+  return { complete: teamIds.size === LFL_CONFIG.leagueSize &&
+      getZooRoster(espnData).length > 0,
+    verifiedTeams: teamIds.size, owns };
+}
+
+function verifyLflAvailability(espnData = {}) {
+  const roster = lflRosterOwnership(espnData);
+  const raw = Array.isArray(espnData.availablePlayers) ? espnData.availablePlayers : [];
+  const usedIds = new Set(), usedNames = new Set();
+  let excludedRostered = 0, excludedDuplicates = 0;
+  const players = [];
+  for (const p of raw) {
+    if (!p?.name) continue;
+    const id = lflIdentity(p);
+    const explicitOwned = /^(?:ZOO|LFL OWNED|OWNED|ROSTERED|ON ROSTER|ONTEAM|ON_TEAM)$/i.test(String(p.ownershipStatus || "")) ||
+      Number(p.lflTeamId || 0) > 0;
+    if (roster.owns(p) || explicitOwned) { excludedRostered++; continue; }
+    if ((id.id && usedIds.has(id.id)) || (id.name && usedNames.has(id.name))) { excludedDuplicates++; continue; }
+    if (id.id) usedIds.add(id.id);
+    if (id.name) usedNames.add(id.name);
+    players.push(p);
+  }
+  // Do not recommend waivers if an LFL roster is missing: a player absent
+  // from incomplete roster data is not proven available.
+  return { players: roster.complete ? players : [], complete: roster.complete,
+    verifiedTeams: roster.verifiedTeams, expectedTeams: LFL_CONFIG.leagueSize,
+    excludedRostered, excludedDuplicates, rawCount: raw.length };
+}
+
+function verifiedAvailablePlayers(espnData = {}) {
+  return verifyLflAvailability(espnData).players;
+}
+
 function buildLeaguePlayerCatalog(
   espnData = {},
   watchList = []
@@ -1170,10 +1231,18 @@ function buildLeaguePlayerCatalog(
     }
   }
 
+  for (const player of getZooRoster(espnData)) {
+    upsert(player, {
+      ownershipStatus: "ZOO", classification: "ZOO",
+      lflTeam: espnData.zoo?.name || "Zoo",
+      lflTeamId: zooTeamId, lineupStatus: player.rosterStatus || player.lineupSlot || "",
+      opponentThisWeek: false
+    });
+  }
+
   for (
     const player
-    of espnData.availablePlayers ||
-    []
+    of verifiedAvailablePlayers(espnData)
   ) {
     upsert(
       player,
@@ -1208,15 +1277,10 @@ function buildLeaguePlayerCatalog(
     of watchList
   ) {
     const match =
-      players.find(
-        player =>
-          normalize(
-            player.name
-          ) ===
-          normalize(
-            watchPlayer.name
-          )
-      );
+      players.find(player => {
+        const a = lflIdentity(player), b = lflIdentity(watchPlayer);
+        return (a.id && a.id === b.id) || (a.name && a.name === b.name);
+      });
 
     if (match) {
       match.onWatchList =
@@ -2929,7 +2993,7 @@ function weeklyAdviceRating(player = {}, posts = []) {
   if (consensusFloor != null) score = Math.max(score, consensusFloor);
 
   // Availability always wins, even if the rankings are optimistic.
-  if (health.score <= 15) score = Math.min(score, 25);
+  if (["OUT", "IR/PUP", "INACTIVE", "SUSPENDED"].includes(health.status)) score = 0;
   else if (health.score <= 40) score = Math.min(score, 50);
   // For offense, actual LFL production is supporting evidence (10%), not a
   // second mandatory gate on an otherwise well-supported current-week rating.
@@ -3094,6 +3158,10 @@ function buildWatchListIntelligence(
     let recommendation = "IGNORE";
     if (catalogPlayer.ownershipStatus === "LFL OWNED") {
       recommendation = score >= 72 ? "TRADE WATCH" : "OWNED - MONITOR";
+    } else if (catalogPlayer.ownershipStatus === "ZOO") {
+      recommendation = "ON ZOO ROSTER";
+    } else if (catalogPlayer.ownershipStatus !== "AVAILABLE") {
+      recommendation = "VERIFY OWNERSHIP";
     } else if (score >= 82) {
       recommendation = "ADD NOW";
     } else if (score >= 68) {
@@ -3126,7 +3194,7 @@ function buildWatchListIntelligence(
       priorityScore: score,
       zooValueScore: score,
       seasonLongRating: score,
-      weeklyAdviceRating: onBye ? null : weekly.score,
+      weeklyAdviceRating: onBye ? 0 : weekly.score,
       weeklyStatus: onBye ? "BYE" : weekly.components.status,
       weeklyComponents: weekly.components,
       recommendation,
@@ -3152,78 +3220,101 @@ function isActiveNflPlayer(player = {}) {
 }
 
 function buildSuggestedWatchList(
-  watchList = [],
-  espnData = {},
-  posts = [],
-  limit = 8
+  watchList = [], espnData = {}, posts = [], limit = 8,
+  watchListIntelligence = [], byeTeams = null
 ) {
-  const zooRoster = getZooRoster(espnData);
-  const counts = countRosterPositions(zooRoster);
-  const watchedIds = new Set((watchList || []).map(player => String(player.playerId || "")).filter(Boolean));
-  const watchedNames = new Set((watchList || []).map(player => normalize(player.name)).filter(Boolean));
+  const counts = countRosterPositions(getZooRoster(espnData));
+  const watchedIds = new Set(), watchedNames = new Set();
+  for (const player of watchList) {
+    const id = lflIdentity(player);
+    if (id.id) watchedIds.add(id.id);
+    if (id.name) watchedNames.add(id.name);
+  }
+  const rankOf = p => {
+    const ranking = p?.expertRanking || p?.components?.expertRanking || {};
+    const raw = Number(ranking.consensusRank || ranking.averageRank);
+    return Number(ranking.expertCount || 0) > 0 && Number.isFinite(raw) && raw > 0 ? raw : null;
+  };
+  const playable = status => !["OUT","IR/PUP","DOUBTFUL","BYE","INACTIVE","SUSPENDED"].includes(String(status || "").toUpperCase());
+  // Compare against the lowest-ranked currently playable watched player
+  // at each position. A new candidate can improve an existing watch slot
+  // even if the user already watches another higher-ranked player there.
+  const watchedLowest = new Map();
+  for (const player of watchListIntelligence) {
+    const pos = canonicalPosition(player.position);
+    const rank = rankOf(player);
+    if (rank == null || !playable(player.weeklyStatus || player.injuryStatus)) continue;
+    const existing = watchedLowest.get(pos);
+    if (!existing || rank > existing.rank) watchedLowest.set(pos, { player, rank });
+  }
 
-  return (espnData.availablePlayers || [])
+  const candidates = verifiedAvailablePlayers(espnData)
     .filter(player => {
-      if (!player?.name) return false;
-      if (!isActiveNflPlayer(player)) return false;
-      const position = canonicalPosition(player.position);
-      if (!position || position === "D/ST") return false;
-      if (watchedIds.has(String(player.playerId || ""))) return false;
-      if (watchedNames.has(normalize(player.name))) return false;
-      return true;
+      if (!player?.name || !isActiveNflPlayer(player)) return false;
+      const pos = canonicalPosition(player.position), id = lflIdentity(player);
+      if (!pos || pos === "D/ST" || watchedIds.has(id.id) || watchedNames.has(id.name)) return false;
+      return playable(playerDecisionContext(player).availability.status) && !zooPlayerOnBye(player, byeTeams);
     })
     .map(player => {
       const position = canonicalPosition(player.position);
-      const profile = getPositionProfile(position);
       const availability = playerAvailabilityContext(player, posts);
-      const score = lflBestPlayerScore(player, counts, posts, null);
-      const marketQuality = playerMarketQuality(player);
-      const news = liveNewsScore(posts, player.name);
-
-      let recommendation = "SCOUT";
-      if (score >= 82) recommendation = "ADD TO WATCH LIST";
-      else if (score >= 70) recommendation = "WATCH CLOSELY";
-      else if (score >= 60) recommendation = "SCOUT";
-      else recommendation = "DEEP WATCH";
-
+      const season = universalPlayerScore(player, posts);
+      const weekly = weeklyAdviceRating(player, posts);
+      const rank = rankOf(player);
+      const comparison = watchedLowest.get(position);
+      const betterRank = rank != null && comparison && rank < comparison.rank;
+      const watchedWeekly = comparison?.player?.weeklyAdviceRating;
+      const weeklyGain = betterRank && watchedWeekly != null && Number.isFinite(Number(watchedWeekly))
+        ? weekly.score - Number(watchedWeekly) : null;
       const reasons = [];
-      reasons.push("ranked on overall LFL player value, not positional quota");
-      if (position === "LB") reasons.push("3 LBs start weekly in the LFL");
-      if (["DL", "CB", "S"].includes(position)) reasons.push(`high-impact LFL ${position} scoring creates starter-upgrade upside`);
-      if (position === "RB") reasons.push("RB scarcity and trade inventory matter in the LFL");
-      if (rosterNeedScore(position, counts) >= 24) reasons.push(`Zoo roster need provides only a small ${position} tie-breaker`);
-      if (marketQuality >= 55) reasons.push("strong current fantasy market signal");
-      if (news >= 15) reasons.push("actionable live news signal");
-      if (availability.injuryAdjustment <= -24) reasons.push(`reserve/injury penalty: ${playerDecisionContext(player).availability.status}`);
+      if (betterRank) {
+        reasons.push(position + " expert #" + rank + " vs " + comparison.player.name +
+          " #" + comparison.rank + (weeklyGain != null
+            ? "; weekly " + weekly.score + " vs " + watchedWeekly : ""));
+      } else if (rank != null) {
+        reasons.push(position + " expert #" + rank + "; weekly value " + weekly.score);
+      }
+      if (rosterNeedScore(position, counts) >= 24) reasons.push("Zoo needs " + position + " depth");
       reasons.push(...availability.roleNotes);
-      if (!reasons.length) reasons.push("Zoo-value profile is stronger than many currently watched options");
-
+      if (!reasons.length) reasons.push("Season and weekly value justify reviewing this available player");
+      // Weekly priority is intentionally different from permanent roster value.
+      const candidateScore = Math.round(weekly.score * 0.70 + season.score * 0.30);
       return {
-        playerId: player.playerId || null,
-        name: player.name,
-        position,
-        nflTeam: player.nflTeam || "",
-        injuryStatus: playerDecisionContext(player).availability.status,
-        zooValueScore: score,
-        priorityScore: score,
-        recommendation,
-        onWatchList: false,
-        watchListStatus: "NOT ON WATCH LIST",
-        percentOwned: player.percentOwned ?? null,
-        percentStarted: player.percentStarted ?? null,
-        components: {
-          ...universalPlayerScore(player, posts).components,
-          expertRanking: player.expertRanking || null
-        },
+        playerId: player.playerId || null, name: player.name, position,
+        nflTeam: player.nflTeam || "", ownershipStatus: "AVAILABLE",
+        injuryStatus: weekly.components.status,
+        zooValueScore: season.score, priorityScore: season.score,
+        seasonLongRating: season.score, weeklyAdviceRating: weekly.score,
+        weeklyStatus: weekly.components.status, weeklyComponents: weekly.components,
+        expertConsensusRank: rank, weeklyRankUpgrade: Boolean(betterRank),
+        weeklyUpgradeOver: betterRank ? comparison.player.name : "",
+        weeklyValueGain: weeklyGain,
+        candidateScore, recommendation: betterRank ? (weeklyGain > 0 ? "REVIEW WEEKLY UPGRADE" : "REVIEW HIGHER RANK") :
+          candidateScore >= 75 ? "ADD TO WATCH LIST" : "WATCH CLOSELY",
+        onWatchList: false, watchListStatus: "NOT ON WATCH LIST",
+        percentOwned: player.percentOwned ?? null, percentStarted: player.percentStarted ?? null,
+        components: { ...season.components, expertRanking: player.expertRanking || null },
         reasons
       };
     })
-    .sort((a, b) => {
-      if (b.zooValueScore !== a.zooValueScore) return b.zooValueScore - a.zooValueScore;
-      return Number(b.percentOwned || 0) - Number(a.percentOwned || 0);
-    })
-    .filter(player => !watchedIds.has(String(player.playerId || "")) && !watchedNames.has(normalize(player.name)))
-    .slice(0, limit);
+    // Do not recommend unranked fringe players solely to fill eight slots.
+    .filter(p => p.weeklyRankUpgrade || p.candidateScore >= 60)
+    .sort((a,b) => Number(b.weeklyRankUpgrade) - Number(a.weeklyRankUpgrade) ||
+      b.candidateScore - a.candidateScore ||
+      (b.weeklyAdviceRating - a.weeklyAdviceRating) ||
+      (a.expertConsensusRank ?? Infinity) - (b.expertConsensusRank ?? Infinity));
+
+  // Surface the best higher-ranked option at each watched position before
+  // filling the remaining slots. This prevents RB/WR volume hiding TE upgrades.
+  const picks = [], chosen = new Set(), covered = new Set();
+  const take = p => { if (!chosen.has(p.name) && picks.length < limit) { picks.push(p); chosen.add(p.name); } };
+  for (const p of candidates) {
+    if (!p.weeklyRankUpgrade || covered.has(p.position)) continue;
+    covered.add(p.position);
+    take(p);
+  }
+  for (const p of candidates) take(p);
+  return picks;
 }
 
 function simulateCountsAfterCut(counts = {}, cutPosition = "") {
@@ -3247,7 +3338,7 @@ function buildBestAvailableOptions(
     if (item?.name) watchMap.set(`name:${normalize(item.name)}`, item);
   }
 
-  return (espnData.availablePlayers || [])
+  return verifiedAvailablePlayers(espnData)
     .filter(player => player && player.name && isActiveNflPlayer(player) && canonicalPosition(player.position) !== "D/ST")
     .map(player => {
       const watchContext =
@@ -3483,7 +3574,7 @@ function buildReplacementRecommendations(
         return isEligible(p);
       })
       .filter(player => player.ownershipStatus === "AVAILABLE" && isActiveNflPlayer(player))
-      .map(player => (espnData.availablePlayers || []).find(p => normalize(p.name) === normalize(player.name)))
+      .map(player => verifiedAvailablePlayers(espnData).find(p => normalize(p.name) === normalize(player.name)))
       .filter(player => player && playable(player))
       .map(player => ({
         source: "WATCH LIST",
@@ -3495,7 +3586,7 @@ function buildReplacementRecommendations(
       }))
       .sort((a, b) => b.score - a.score);
 
-    const available = (espnData.availablePlayers || []).filter(p => p?.name && isActiveNflPlayer(p) && playable(p))
+    const available = verifiedAvailablePlayers(espnData).filter(p => p?.name && isActiveNflPlayer(p) && playable(p))
       .filter(player => {
         const p = canonicalPosition(player.position);
         return isEligible(p);
@@ -3960,14 +4051,14 @@ function buildExpendability(espnData = {}, posts = [], watchListIntelligence = [
 
 function buildSituationChanges(espnData = {}, posts = []) {
   const roster = getZooRoster(espnData);
-  const pool = [...roster, ...(espnData.availablePlayers || [])];
-  const own = new Set(roster.map(p => normalize(p.name)));
+  const pool = roster.filter(player => player?.name);
+  const own = new Set(pool.map(p => normalize(p.name)));
   const candidates = new Map();
   const cutoff = Date.now() - 12 * 3600000;
   function add(player, direction, reason, post, impact, ongoing = false) {
     const key = normalize(player.name);
     const item = { player: player.name, position: canonicalPosition(player.position),
-      context: own.has(key) ? "ZOO" : "AVAILABLE", direction, reason,
+      context: "ZOO", direction, reason,
       headline: post?.headline || post?.title || (ongoing ? "Current role / availability" : ""),
       publishedAt: post?.publishedAt || "", link: post?.link || "", impactScore: impact,
       ongoing };
@@ -6834,6 +6925,9 @@ exports.handler = async function () {
       );
     }
 
+    const availabilityVerification = verifyLflAvailability(espnData);
+    espnData.availablePlayers = availabilityVerification.players;
+    espnData.availablePlayerCount = availabilityVerification.players.length;
     const watchList =
       Array.isArray(
         espnData.watchList
@@ -7009,7 +7103,9 @@ exports.handler = async function () {
         watchList,
         espnData,
         posts,
-        8
+        8,
+        watchListIntelligence,
+        zooByeTeams
       );
 
     // Give every Zoo roster player the exact same universal 0-100 Player Score
@@ -7024,7 +7120,7 @@ exports.handler = async function () {
         nflTeam: player.nflTeam || "",
         playerScore: universal.score,
         seasonLongRating: universal.score,
-        weeklyAdviceRating: zooOnBye(player) ? null : weekly.score,
+        weeklyAdviceRating: zooOnBye(player) ? 0 : weekly.score,
           weeklyStatus: zooOnBye(player) ? "BYE" : weekly.components.status,
         components: universal.components,
         weeklyComponents: weekly.components
@@ -7054,7 +7150,7 @@ exports.handler = async function () {
           name: player.name || "",
           position: canonicalPosition(player.position),
           nflTeam: player.nflTeam || "",
-          weeklyAdviceRating: zooOnBye(fullPlayer) ? null : weekly.score,
+          weeklyAdviceRating: zooOnBye(fullPlayer) ? 0 : weekly.score,
           weeklyStatus: zooOnBye(fullPlayer) ? "BYE" : weekly.components.status,
           components: weekly.components
         };
@@ -7353,6 +7449,15 @@ exports.handler = async function () {
           },
 
           sourceStatus,
+          availabilityVerification: {
+            complete: availabilityVerification.complete,
+            verifiedTeams: availabilityVerification.verifiedTeams,
+            expectedTeams: availabilityVerification.expectedTeams,
+            excludedRostered: availabilityVerification.excludedRostered,
+            excludedDuplicates: availabilityVerification.excludedDuplicates,
+            rawCount: availabilityVerification.rawCount,
+            verifiedCount: availabilityVerification.players.length
+          },
           diagnosticEspnPlayers: buildEspnPlayerDiagnostic(espnData),
           expertRankings: {
             week: expertRankings.week,
