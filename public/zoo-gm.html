@@ -1156,7 +1156,7 @@
   <section class="panel">
     <div class="panel-header">
       <h2>Situation Changes +/-</h2>
-      <span class="news-time">Meaningful player situations that improved or worsened</span>
+      <span class="news-time">Meaningful situation changes affecting Zoo's roster</span>
     </div>
     <div class="panel-body">
       <div id="opportunityOpponentAlerts" class="decision-list">
@@ -1214,7 +1214,7 @@
 <section class="panel suggested-watch-panel">
     <div class="panel-header">
       <h2>Potential Watchlist Candidates</h2>
-      <span class="news-time">Top players identified by Zoo GM who are not currently on your ESPN Watch List.</span>
+      <span class="news-time">Verified available LFL players who are not already on your ESPN Watch List.</span>
     </div>
     <div class="panel-body table-wrap watch-scroll">
       <table>
@@ -1222,7 +1222,7 @@
           <tr>
             <th>Player</th>
             <th>Pos</th>
-            <th>Zoo Value</th>
+            <th>Season | This Week</th>
             <th>Status</th>
             <th>Why</th>
           </tr>
@@ -1748,7 +1748,9 @@
       const toRating = value => value != null && value !== "" && Number.isFinite(Number(value)) ? Number(value) : null;
       const seasonLongRating = toRating(scoreEntry?.seasonLongRating ?? scoreEntry?.playerScore);
       const weeklyAdviceRating = toRating(scoreEntry?.weeklyAdviceRating);
-      const rosterWeeklyLabel = scoreEntry?.weeklyStatus === "BYE" ? "BYE"
+      const rosterStatus = String(scoreEntry?.weeklyStatus || "").toUpperCase();
+      const rosterWeeklyLabel = rosterStatus === "BYE" ? "0 (BYE)"
+        : ["OUT","IR/PUP","INACTIVE","SUSPENDED"].includes(rosterStatus) ? "0 (" + esc(rosterStatus) + ")"
         : weeklyAdviceRating == null ? "—" : esc(weeklyAdviceRating);
 
       rows.push(`
@@ -1792,11 +1794,13 @@
       );
       const season = ratingNumber(player.seasonLongRating ?? player.zooValueScore ?? player.priorityScore);
       const weeklyStatus = player.weeklyStatus || weeklyEntry?.weeklyStatus || "";
-      const weekly = weeklyStatus === "BYE" ? null : ratingNumber(
+      const weekly = ratingNumber(
         Object.prototype.hasOwnProperty.call(player, "weeklyAdviceRating")
           ? player.weeklyAdviceRating : weeklyEntry?.weeklyAdviceRating
       );
-      const weeklyLabel = weeklyStatus === "BYE" ? "BYE" : weekly == null ? "—" : esc(weekly);
+      const weeklyLabel = weeklyStatus === "BYE" ? "0 (BYE)"
+        : ["OUT","IR/PUP","INACTIVE","SUSPENDED"].includes(weeklyStatus) ? "0 (" + esc(weeklyStatus) + ")"
+        : weekly == null ? "—" : esc(weekly);
       const actionClass = String(player.recommendation || "")
         .replace(/\s+/g, "-")
         .replace(/[^A-Za-z0-9-]/g, "");
@@ -1831,43 +1835,56 @@
   function renderSuggestedWatchList() {
     const body = document.getElementById("suggestedWatchBody");
     if (!body) return;
-
-    const suggested =
-      intelligenceData?.suggestedWatchList ||
-      intelligenceData?.suggestedWatchListIntelligence ||
-      intelligenceData?.suggestedWatchlist ||
-      [];
-
-    if (!suggested.length) {
-      body.innerHTML = '<tr><td colspan="5" class="empty">No strong new players outside your current Watch List right now.</td></tr>';
+    const ownership = intelligenceData?.availabilityVerification;
+    const identity = player => ({
+      id: String(player?.playerId ?? player?.id ?? ""),
+      name: String(player?.name || "").toLowerCase().replace(/\b(?:jr\.?|sr\.?|ii|iii|iv|v)$/i, "").replace(/[^a-z0-9]/g, "")
+    });
+    const occupied = new Set(), ownedNames = new Set();
+    for (const player of [...getZooRoster(), ...(espnData?.teams || []).flatMap(team => team.roster || [])]) {
+      const key = identity(player);
+      if (key.id) occupied.add(key.id);
+      if (key.name) ownedNames.add(key.name);
+    }
+    const raw = intelligenceData?.suggestedWatchList || intelligenceData?.suggestedWatchListIntelligence || intelligenceData?.suggestedWatchlist || [];
+    const suggested = raw.filter(player => {
+      const key = identity(player);
+      return !occupied.has(key.id) && !ownedNames.has(key.name) &&
+        (!player.ownershipStatus || player.ownershipStatus === "AVAILABLE") &&
+        !["OUT","IR/PUP","DOUBTFUL","BYE","INACTIVE","SUSPENDED"].includes(String(player.weeklyStatus || player.injuryStatus || "").toUpperCase());
+    });
+    if (ownership?.complete === false) {
+      body.innerHTML = '<tr><td colspan="5" class="empty">Waiting for complete LFL roster sync before recommending available players.</td></tr>';
       return;
     }
-
+    if (!suggested.length) {
+      body.innerHTML = '<tr><td colspan="5" class="empty">No verified available Watch List upgrades right now.</td></tr>';
+      return;
+    }
+    const rating = value => value != null && value !== "" && Number.isFinite(Number(value)) ? esc(Number(value)) : "—";
+    const weeklyIndex = intelligenceData?.weeklyAdviceScores || [];
     body.innerHTML = suggested.slice(0, 8).map(player => {
-      const score = Number(
-        player.zooValueScore ??
-        player.priorityScore ??
-        player.acquisitionScore ??
-        player.score ??
-        0
-      );
-
+      const key = identity(player);
+      const week = weeklyIndex.find(p => {
+        const other = identity(p);
+        return (key.id && key.id === other.id) || (key.name && key.name === other.name);
+      });
+      const season = rating(player.seasonLongRating ?? player.zooValueScore ?? player.priorityScore);
+      const weekly = rating(player.weeklyAdviceRating ?? week?.weeklyAdviceRating);
       const reasons = Array.isArray(player.reasons)
-        ? player.reasons.filter(reason => !/ranked on overall LFL player value/i.test(reason)).slice(0, 1).join(" · ")
-        : (player.reason || player.why || player.recommendation || "Zoo-value opportunity");
-
-      const team = player.nflTeam || player.proTeam || player.team || "";
-      const status = player.injuryStatus || player.availabilityStatus || "";
-
+        ? player.reasons.filter(reason => !/ranked on overall LFL player value/i.test(reason)).slice(0, 2).join(" · ")
+        : (player.reason || player.why || player.recommendation || "Review available player");
+      const status = player.injuryStatus || "";
       return `
         <tr>
-          <td>
-            <strong>${esc(player.name || "—")}</strong>
-            ${(team || status) ? `<div class="news-time">${esc([team, status].filter(Boolean).join(" · "))}</div>` : ""}
+          <td><strong>${esc(player.name || "—")}</strong>
+            <div class="news-time">${esc([player.nflTeam, status].filter(Boolean).join(" · "))}</div>
           </td>
           <td>${esc(player.position || "—")}</td>
-          <td class="priority-score">${score}</td>
-          <td><span class="watch-action WATCH-CLOSELY">${esc(player.watchListStatus || "NOT ON WATCH LIST")}</span></td>
+          <td><strong class="priority-score">Season ${season}</strong>
+            <div class="roster-player-meta">This Week ${weekly}</div>
+          </td>
+          <td><span class="watch-action WATCH-CLOSELY">${player.weeklyRankUpgrade ? (player.weeklyValueGain > 0 ? "WEEKLY UPGRADE" : "HIGHER RANK") : "AVAILABLE"}</span></td>
           <td>${esc(reasons)}</td>
         </tr>
       `;
@@ -2108,24 +2125,25 @@
   function renderOpportunityOpponentAlerts() {
     const container = document.getElementById("opportunityOpponentAlerts");
     if (!container) return;
-    const rows = intelligenceData?.situationChanges || [];
+    const rosterNames = new Set(getZooRoster().map(p =>
+      String(p.name || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "")));
+    const seen = new Set();
+    const rows = (intelligenceData?.situationChanges || []).filter(item => {
+      const key = String(item.player || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
+      if (!key || seen.has(key) || !rosterNames.has(key) || item.context !== "ZOO") return false;
+      seen.add(key); return true;
+    });
     if (!rows.length) {
-      container.innerHTML = '<div class="empty">No verified meaningful Zoo or available-player changes in the last 12 hours.</div>';
+      container.innerHTML = '<div class="empty">No verified meaningful situation changes affecting Zoo roster players.</div>';
       return;
     }
-    const seen = new Set();
-    container.innerHTML = rows.filter(item => {
-      const key = String(item.player || "").trim().toLowerCase();
-      if (!key || seen.has(key) || !["ZOO", "AVAILABLE"].includes(item.context)) return false;
-      seen.add(key);
-      return true;
-    }).slice(0, 8).map(item => {
+    container.innerHTML = rows.slice(0, 8).map(item => {
       const negative = item.direction === "WORSENED";
       const detail = decodeNewsText(item.reason || item.headline || "").slice(0, 370);
       return `<div class="decision-row"><div class="decision-row-top">
         <div class="decision-row-name">${esc(item.player)}</div>
         <span class="tag ${negative ? "opponent" : "available"}">${negative ? "− WORSENED" : "+ IMPROVED"}</span>
-        </div><div class="decision-row-detail">${esc(item.context)} · ${esc(detail)}</div></div>`;
+        </div><div class="decision-row-detail">${esc(detail)}</div></div>`;
     }).join("");
   }
 
