@@ -2805,11 +2805,12 @@ function universalPlayerScore(player = {}, posts = []) {
 // ============================================================
 // WEEKLY ADVICE RATING (0-100)
 // Separate from the existing season-long Player Score.
-// 30% weekly expert consensus
-// 20% current role / opportunity
-// 30% actual LFL production (season average and current-week actual)
-// 15% health / availability
-//  5% matchup/news (neutral 50 until a reliable NFL matchup feed is added)
+// QB/RB/WR/TE: 55% weekly expert consensus, 10% actual LFL production,
+// 20% current role, 10% availability, 5% neutral matchup/news.
+// IDP and K retain their existing 30/30/20/15/5 weights. IDP missing-rank
+// rules and their two-source consensus are unchanged. No ESPN projections.
+// Strong multi-expert offensive consensus can establish an elite weekly grade
+// for a healthy player, independently of full-season production.
 // ============================================================
 const WEEKLY_ADVICE_POOLS = {
   QB: 32, RB: 60, WR: 60, TE: 30, K: 30,
@@ -2884,17 +2885,21 @@ function weeklyAdviceRating(player = {}, posts = []) {
   const matchupNews = 50;
   const idpPosition = ["LB", "DL", "CB", "S"].includes(position);
 
-  // Weekly weighting favors expert consensus, actual production, and near-term role changes.
-  // Matchup stays neutral until a trustworthy opponent feed is connected.
+  // Weekly expert consensus should drive start/sit decisions, especially
+  // for offense. Preserve the prior IDP/K calibration and LFL actuals.
+  const offense = ["QB", "RB", "WR", "TE"].includes(position);
+  const weights = offense
+    ? { expert: 0.55, production: 0.10, role: 0.20, health: 0.10, matchup: 0.05 }
+    : { expert: 0.30, production: 0.30, role: 0.20, health: 0.15, matchup: 0.05 };
   const hasExpert = expert != null;
-  const expertWeight = hasExpert ? 0.30 : 0;
-  const otherWeight = hasExpert ? 1 : 0.70;
+  const expertWeight = hasExpert ? weights.expert : 0;
+  const otherWeight = hasExpert ? 1 : 1 - weights.expert;
   let score = (
     (hasExpert ? expert * expertWeight : 0) +
-    (production.score * 0.30) +
-    (role * 0.20) +
-    (health.score * 0.15) +
-    (matchupNews * 0.05)
+    (production.score * weights.production) +
+    (role * weights.role) +
+    (health.score * weights.health) +
+    (matchupNews * weights.matchup)
   ) / otherWeight;
   // A recent role change makes full-season usage less predictive of this week.
   // Do not fabricate LFL points: add a transparent forward-opportunity signal.
@@ -2907,18 +2912,39 @@ function weeklyAdviceRating(player = {}, posts = []) {
       score = Math.max(score, Math.min(94, floor));
     }
   }
-  // Availability is a hard weekly constraint, even when experts are optimistic.
+  // The weekly ranking column uses consensusRank; the average of individual
+  // ranks must also be strong so a sparse or optimistic ordinal alone is not
+  // sufficient. Top-tier thresholds reflect LFL starting demand, not names.
+  const consensusRank = Number(player.expertRanking?.consensusRank);
+  const expertCount = Number(player.expertRanking?.expertCount || 0);
+  const availableExperts = Number(player.expertRanking?.availableExpertCount || 0);
+  const eliteLimit = { QB: 5, RB: 12, WR: 12, TE: 5 }[position] || 0;
+  const rankForFloor = Math.max(rank || 0, consensusRank || 0);
+  const eliteConsensus = offense && health.status === "ACTIVE" &&
+    expertCount >= Math.max(3, Math.ceil(availableExperts * 0.60)) &&
+    rank > 0 && rankForFloor <= eliteLimit && ctx.directRole >= 0;
+  const consensusFloor = eliteConsensus
+    ? Math.round(92 + 6 * (1 - (Math.max(1, rankForFloor) - 1) / Math.max(1, eliteLimit - 1)))
+    : null;
+  if (consensusFloor != null) score = Math.max(score, consensusFloor);
+
+  // Availability always wins, even if the rankings are optimistic.
   if (health.score <= 15) score = Math.min(score, 25);
   else if (health.score <= 40) score = Math.min(score, 50);
-  // Require corroborating expert, production, and role evidence for 90+.
-  if (!(expert >= 85 && role >= 65 && health.score >= 90 &&
-      (production.score >= 85 || (ctx.weeklyOpportunity >= 20 && Number(player.expertRanking?.expertCount || 0) >= 2)))) {
-    score = Math.min(score, 89);
-  }
+  // For offense, actual LFL production is supporting evidence (10%), not a
+  // second mandatory gate on an otherwise well-supported current-week rating.
+  // Preserve the original IDP/K corroboration rules.
+  const corroborated = expert >= 85 && role >= 65 && health.score >= 90 &&
+    ((offense ? expertCount >= 3 : production.score >= 85) ||
+      (ctx.weeklyOpportunity >= 20 && expertCount >= 2));
+  if (!(eliteConsensus || corroborated)) score = Math.min(score, 89);
   return {
     score: clamp(Math.round(score), 0, 100),
     components: {
       weeklyExpertConsensus: expert,
+      consensusRank: consensusRank > 0 ? consensusRank : null,
+      consensusFloor,
+      ratingWeights: weights,
       currentRoleOpportunity: role,
       recentLflProduction: production.score,
       healthAvailability: health.score,
@@ -2930,10 +2956,8 @@ function weeklyAdviceRating(player = {}, posts = []) {
       status: health.status,
       rawStatus: health.rawStatus,
       statusConflict: health.conflict,
-      averageRank: Number.isFinite(Number(player?.expertRanking?.averageRank))
-        ? Number(player.expertRanking.averageRank)
-        : null,
-      expertCount: Number(player?.expertRanking?.expertCount || 0)
+      averageRank: rank > 0 && Number.isFinite(rank) ? rank : null,
+      expertCount
     }
   };
 }
@@ -3012,7 +3036,8 @@ function buildWatchListIntelligence(
   watchList = [],
   playerCatalog = [],
   espnData = {},
-  posts = []
+  posts = [],
+  byeTeams = null
 ) {
   const zooRoster = getZooRoster(espnData);
   const counts = countRosterPositions(zooRoster);
@@ -3061,7 +3086,10 @@ function buildWatchListIntelligence(
       LFL_CONFIG.philosophy.singleCarryPositions.includes(position) &&
       currentCount >= preferred;
 
-    score = universalPlayerScore(catalogPlayer, posts).score;
+    const season = universalPlayerScore(catalogPlayer, posts);
+    score = season.score;
+    const weekly = weeklyAdviceRating(catalogPlayer, posts);
+    const onBye = zooPlayerOnBye(catalogPlayer, byeTeams);
 
     let recommendation = "IGNORE";
     if (catalogPlayer.ownershipStatus === "LFL OWNED") {
@@ -3097,9 +3125,13 @@ function buildWatchListIntelligence(
       lflTeam: catalogPlayer.lflTeam || "",
       priorityScore: score,
       zooValueScore: score,
+      seasonLongRating: score,
+      weeklyAdviceRating: onBye ? null : weekly.score,
+      weeklyStatus: onBye ? "BYE" : weekly.components.status,
+      weeklyComponents: weekly.components,
       recommendation,
       components: {
-        ...universalPlayerScore(catalogPlayer, posts).components,
+        ...season.components,
         expertRanking: catalogPlayer.expertRanking || null,
         claimRisk,
         replacementValue
@@ -6968,7 +7000,8 @@ exports.handler = async function () {
         watchList,
         playerCatalog,
         espnData,
-        posts
+        posts,
+        zooByeTeams
       );
 
     const suggestedWatchList =
@@ -7021,8 +7054,8 @@ exports.handler = async function () {
           name: player.name || "",
           position: canonicalPosition(player.position),
           nflTeam: player.nflTeam || "",
-          weeklyAdviceRating: zooOnBye(player) ? null : weekly.score,
-          weeklyStatus: zooOnBye(player) ? "BYE" : weekly.components.status,
+          weeklyAdviceRating: zooOnBye(fullPlayer) ? null : weekly.score,
+          weeklyStatus: zooOnBye(fullPlayer) ? "BYE" : weekly.components.status,
           components: weekly.components
         };
       });
